@@ -1,0 +1,455 @@
+#version 430 core
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in; // You may use x and y size to be different from 1. In such a case adjust the workgroup numbers during shader dispatch time
+
+// Declare an image2D variable to represent a viewport raster image
+
+ layout (rgba32f, binding = 0) uniform image2D outputImage;
+
+// Define a Ray structure
+
+// Inside the compute shader kernel
+
+struct Ray {
+    vec3 origin;
+    vec3 direction;
+    float t_max;
+    int depth;
+};
+
+// Object material; we need to find a way to make this in main
+struct Material {
+    vec4 color;
+    vec3 reflectivity;
+    float _pad0;
+    vec3 emission;
+    // float wavelength;
+};
+
+// Point of intersection on an object's surface
+struct SurfaceIntersection{
+    bool did_hit;
+    vec3 intersection;
+    vec3 normal;
+    Material material;
+    float t;
+};
+
+// Box...duh
+struct Box{
+    vec3 min;
+    vec3 max;
+};
+
+// Sphere...duh
+struct Sphere{
+    vec3 center;
+    float radius;
+    vec3 color;
+    float padding;
+};
+
+// Object
+struct Object{
+    vec4 type;
+    vec3 center;
+    float _pad1;
+    vec3 scale;
+    float _pad2;
+    vec3 color;
+    float _pad3;
+    mat4 transformation;
+};
+
+// Object buffer
+layout (std430, binding = 1) readonly buffer objectDataBuffer{
+    Object objects[];
+};
+
+// Uniforms for the box
+uniform vec3 box_center;
+uniform float box_diagonal;
+
+// Uniforms for the camera, light, up, and FOV
+uniform vec3 camera_center;
+uniform vec4 light_pos;
+uniform vec3 up;
+uniform float fov;
+
+// Offset to account for computer floating point error
+const float error_range = 0.001;
+// Max times to reflect
+const int MAX_REFLECTION_DEPTH = 2;
+// Max samples for the spectral-to-rgb stuff
+const int SAMPLES = 6;
+
+// Swap two values
+void swap(inout float x, inout float y){
+    float temp = x;
+    x = y;
+    y = temp;
+}
+
+// HASH FOR RANDOM
+// Taken from online. Not truly random, but okay.
+uint hash(uint x){
+    x ^= x >> 17;
+    x *= 0xed5ad4bbU;
+    x ^= x >> 11;
+    x *= 0xac4c1b51U;
+    x ^= x >> 15;
+    x *= 0x31848babU;
+    x ^= x >> 14;
+    return x;
+}
+
+// RANDOM. Sorta. Not super random but it's fine,
+float random(inout uint seed) {
+    seed = hash(seed);
+    return float(seed) / float(0xffffffffU);
+}
+
+// Get random wavelength
+float getRandomWavelength(ivec2 pixelCoord, int index) {
+    // Semirandom wavelength
+    uint seed = uint(pixelCoord.x * 73856093 ^ pixelCoord.y * 19349663 ^ index * 83492791);
+    // 380 to 750 nm
+    float lambdaMin = 380.0;
+    float lambdaMax = 750.0;
+    // Mix the wave
+    return mix(lambdaMin, lambdaMax, random(seed));
+}
+
+// Vector cosine
+float vector_cos(vec3 a, vec3 b){
+    return max(dot(a, b), 0.0);
+}
+
+// Get the material from an object (hard-coded for the object type)
+Material getMaterial(Object obj){
+    Material m;
+    m.color = vec4(obj.color, 1.0);
+    if(obj.type[0] == 0)
+        m.reflectivity = vec3(0.7);
+    else
+        m.reflectivity = vec3(0.1);
+    m.emission = vec3(0.0);
+    return m;
+}
+
+// Get the intersection of a ray at t
+vec3 at(Ray r, float t){
+    return r.origin + (t * r.direction);
+}
+
+// Fresnel reflectance
+vec3 fresnel(vec3 normal, vec3 view, vec3 f0){
+    float cos_theta = clamp(dot(normal, view), 0.0, 1.0);
+    return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
+}
+
+// Spectrum to RGB approximation
+// Doesn't rely on real indexing, but is an ok approximation
+vec3 spectrumToRGB(float wavelength) {
+    float r = 0.0, g = 0.0, b = 0.0;
+
+    if (wavelength >= 380.0 && wavelength <= 440.0) {
+        r = -(wavelength - 440.0) / (440.0 - 380.0);
+        b = 1.0;
+    } else if (wavelength > 440.0 && wavelength <= 490.0) {
+        g = (wavelength - 440.0) / (490.0 - 440.0);
+        b = 1.0;
+    } else if (wavelength > 490.0 && wavelength <= 510.0) {
+        g = 1.0;
+        b = -(wavelength - 510.0) / (510.0 - 490.0);
+    } else if (wavelength > 510.0 && wavelength <= 580.0) {
+        r = (wavelength - 510.0) / (580.0 - 510.0);
+        g = 1.0;
+    } else if (wavelength > 580.0 && wavelength <= 645.0) {
+        r = 1.0;
+        g = -(wavelength - 645.0) / (645.0 - 580.0);
+    } else if (wavelength > 645.0 && wavelength <= 780.0) {
+        r = 1.0;
+    }
+
+    // Let’s scale intensity for human eye sensitivity
+    float intensity = 1.0;
+    if (wavelength < 420.0)
+        intensity = 0.3 + 0.7 * (wavelength - 380.0) / (420.0 - 380.0);
+    else if (wavelength > 700.0)
+        intensity = 0.3 + 0.7 * (780.0 - wavelength) / (780.0 - 700.0);
+
+    return vec3(r, g, b) * intensity;
+}
+
+// Check if our ray intersects our sphere
+float sphere_hit(Object sphere, Ray ray){
+    vec3 oc = ray.origin - sphere.center;
+    float a = dot(ray.direction, ray.direction);
+    float b = 2.0 * dot(ray.direction, oc);
+    float c = dot(oc, oc) - (sphere.scale.x * sphere.scale.x);
+    float discriminant = (b * b) - (4 * a * c);
+    if (discriminant < 0) return -1.0;
+    return (-b - sqrt(discriminant)) / (2.0 * a);
+}
+
+// AABB bounds
+const vec3 AABB_min = vec3(-1.0, -1.0, -1.0);
+const vec3 AABB_max = vec3(1.0, 1.0, 1.0);
+
+// Check if our ray intersects a wall
+bool wall_hit(const Ray ray, const Object object, out SurfaceIntersection point){
+    vec3 intersection, normal;
+    float t;
+    // Transform ray to AABB space
+    Ray inverted_ray;
+    inverted_ray.origin = vec3(inverse(object.transformation) * vec4(ray.origin, 1.0));
+    inverted_ray.direction = vec3(inverse(object.transformation) * vec4(ray.direction, 0.0));
+
+    vec3 tMin = (AABB_min - inverted_ray.origin) / inverted_ray.direction;
+    vec3 tMax = (AABB_max - inverted_ray.origin) / inverted_ray.direction;
+    vec3 t1 = min(tMin, tMax);
+    vec3 t2 = max(tMin, tMax);
+
+    float t_min = max(max(t1.x, t1.y), t1.z);
+    float t_max = min(min(t2.x, t2.y), t2.z);
+    if(t_min > t_max || t_min < 0.0) return false;
+
+    // Update our minimum t
+    t = t_min;
+
+    // The intersection is at t_min
+    intersection = at(inverted_ray, t_min);
+    // Local normal
+    if(abs(intersection.x - AABB_max.x) < error_range) normal = vec3(1.0, 0.0, 0.0);
+    else if(abs(intersection.x - AABB_min.x) < error_range) normal = vec3(-1.0, 0.0, 0.0);
+    else if(abs(intersection.y - AABB_max.y) < error_range) normal = vec3(0.0, 1.0, 0.0);
+    else if(abs(intersection.y - AABB_min.y) < error_range) normal = vec3(0.0, -1.0, 0.0);
+    else if(abs(intersection.z - AABB_max.z) < error_range) normal = vec3(0.0, 0.0, 1.0);
+    else normal = vec3(0.0, 0.0, -1.0);
+    // Transform to world space
+    normal = normalize(transpose(inverse(mat3(object.transformation))) * normal);
+    
+    point.intersection = vec3(object.transformation * vec4(intersection, 1.0));
+    point.normal = normal;
+    point.t = t;
+
+    // All done!
+    return true;
+}
+
+// Generalized raycast function
+void raycast(const Ray ray, const vec3 w, out SurfaceIntersection point, bool isShadowRay){
+    float t = 1e6;
+    vec3 unit_direction = normalize(at(ray, -1.0) - vec3(0,0,-1));
+    float a = 0.5*(unit_direction.y + 1.0);
+    // Initialize the point to nothingness
+    point.material.color = vec4((1.0-a)*vec3(1.0, 1.0, 1.0) + a*vec3(0.5, 0.7, 1.0), 1.0);
+    point.material.reflectivity = vec3(0.0);
+    point.material.emission = vec3(0.0);
+    point.did_hit = false;
+
+    // Need to check each object to see if we have an intersection
+    for(int i = 0; i < objects.length(); i++){
+        // Spheres
+        if(objects[i].type[0] == 0){
+            vec4 temp_color;
+            float temp_t = sphere_hit(objects[i], ray);
+            // If we hit...
+            if(temp_t > error_range && temp_t < t){
+                // If it's a shadow and fits the criteria...
+                if(isShadowRay && temp_t < ray.t_max){
+                    point.intersection = at(ray, temp_t);
+                    point.normal = normalize(point.intersection - objects[i].center);
+                    point.material = getMaterial(objects[i]);
+                    point.material.color = vec4(0,0,0,1);
+                    point.t = temp_t;
+                    point.did_hit = true;
+                    return;
+                }
+                // Otherwise...
+                else if(!isShadowRay){
+                    t = temp_t;
+                    point.intersection = at(ray, t);
+                    point.normal = normalize(point.intersection - objects[i].center);
+                    vec3 light_direction = normalize(light_pos.xyz - point.intersection);
+                    float diffuse = max(dot(point.normal, light_direction), 0.0);
+                    point.material = getMaterial(objects[i]);
+                    point.t = t;
+                    point.did_hit = true;
+                }
+            }
+        }
+        // Walls
+        else if(objects[i].type[0] == 1){
+            SurfaceIntersection temp_point;
+            // If we hit something and it's in range...
+            if(wall_hit(ray, objects[i], temp_point) && temp_point.t > error_range && temp_point.t < t){
+                // If shadow...
+                if(isShadowRay && temp_point.t < ray.t_max){
+                    point.intersection = temp_point.intersection;
+                    point.normal = temp_point.normal;
+                    point.material = getMaterial(objects[i]);
+                    point.material.color = vec4(0,0,0,1);
+                    point.t = temp_point.t;
+                    point.did_hit = true;
+                    return;
+                }
+                // Otherwise...
+                else if(!isShadowRay){
+                    t = temp_point.t;
+                    point.intersection = temp_point.intersection;
+                    point.normal = temp_point.normal;
+                    point.material = getMaterial(objects[i]);
+                    point.t = temp_point.t;
+                    point.did_hit = true;
+                }
+            }
+        }
+    }
+    // If we have a shadow ray but never hit anything, it's a nothingburger
+    if(isShadowRay){
+        point.material.color = vec4(1);
+        point.material.reflectivity = vec3(1.0);
+        point.material.emission = vec3(0.0);
+    }
+}
+
+void main() {
+
+    // Get thread coordinates
+
+    uint x = gl_GlobalInvocationID.x;
+
+    uint y = gl_GlobalInvocationID.y;
+
+    // Query the output image size.
+    ivec2 size = imageSize(outputImage);
+
+    // Ensure (x, y) are within bounds.
+    if (x >= size.x || y >= size.y) return;
+
+    // Compute normalized device coordinates for this pixel.
+    float pixel_u = float(x) / float(size.x - 1);
+    float pixel_v = float(y) / float(size.y - 1);
+
+    // Window specs
+    int width = 640;
+    int height = 480;
+
+    // Lookat vector
+    vec3 lookat = box_center;
+
+    // Stuff for viewing
+    float focal_length = length((camera_center - lookat));
+    float viewport_height = 2.0 * tan(fov) * focal_length;
+    float viewport_width = viewport_height * (float(width) / height);
+
+    // Set up dimensions
+    vec3 w = normalize(camera_center - lookat);
+    vec3 u = normalize(cross(up, w));
+    vec3 v = cross(w, u);
+
+    // Get the horizontal and vertical viewport edge vectors
+    vec3 viewport_u = viewport_width * u;
+    vec3 viewport_v = viewport_height * -v;
+
+    // Get pixel-to-pixel delta vectors
+    vec3 delta_u = viewport_u / width;
+    vec3 delta_v = viewport_v / height;
+
+    // Get upper left pixel
+    vec3 upper_left_corner = camera_center - (focal_length * w) - (viewport_u / 2) - (viewport_v / 2);
+    vec3 pixel100_loc = upper_left_corner + 0.5 * (delta_u + delta_v);
+    vec3 pixel_center = pixel100_loc + (x * delta_u) + (y * delta_v);
+
+    // Holds our final category
+    vec4 final_color = vec4(0.0);
+    
+    for(int j = 0; j < SAMPLES; j++){
+
+        // SPECTRAL SHENANIGANS
+        float wavelength = getRandomWavelength(ivec2(x, y), j);
+        vec3 spectral_rgb = normalize(spectrumToRGB(wavelength) + vec3(error_range));
+
+        // Generate ray through pixel (x, y).
+        Ray ray;
+        ray.origin = camera_center;
+        ray.direction = pixel_center - camera_center;
+        ray.t_max = 1e6;
+        ray.depth = 0;
+    
+        // Holds our potential intersection
+        SurfaceIntersection point;
+
+        // Color for this sample with attenuation for reflections
+        vec3 attenuation = vec3(1.0);
+        vec4 color = vec4(0.0);
+
+        // For max number of reflections
+        for(int i = 0; i < MAX_REFLECTION_DEPTH; i++){
+
+            // Cast our ray
+            raycast(ray, w, point, false);
+
+            // If our point didn't hit, just call our color the point's color and exit
+            if(!point.did_hit){
+                color += point.material.color * vec4(attenuation, 1.0);
+                break;
+            }
+
+            // If point DID hit
+            if(point.did_hit){
+                // Check for shadow
+                Ray shadow_ray;
+                
+                // For directional light...
+                if(light_pos.w == 0){
+                    shadow_ray.direction = normalize(light_pos.xyz);
+                    shadow_ray.t_max = 1e6;
+                }
+                // For point light...
+                else{
+                    shadow_ray.direction = normalize(light_pos.xyz - point.intersection);
+                    shadow_ray.t_max = length(light_pos.xyz - point.intersection);
+                }
+
+                // Update the shadow's origin to avoid surface z-fighting
+                shadow_ray.origin = point.intersection + shadow_ray.direction * error_range;
+
+                // Send out the shadow ray
+                SurfaceIntersection shadow_point;
+                raycast(shadow_ray, w, shadow_point, true);
+            
+                // Fresnel calc
+                vec3 f0 = mix(vec3(0.4), vec3(point.material.color), 0.0);
+                vec3 fresnel_color = fresnel(normalize(point.normal), normalize(-ray.direction), f0);
+                vec3 diffuse = vec3(point.material.color) * vec3(shadow_point.material.color) * clamp(dot(normalize(light_pos.xyz - point.intersection), point.normal), 0.0, 1.0);
+
+                // Update the color with diffuse, spectral, current color, fresnel color, and attenuation
+                color += vec4(mix(diffuse * spectral_rgb, vec3(color), fresnel_color) * attenuation, 1.0);
+
+                // If we hit as a shadow, there's nothing else to do!
+                if(shadow_point.did_hit) break;
+
+                // Update the attenuation based on reflectivity
+                attenuation *= shadow_point.material.reflectivity;
+            }
+
+            // Update the ray for the next loop to be a reflection
+            vec3 reflection_ray = reflect(ray.direction, point.normal);
+            ray.origin = point.intersection + reflection_ray * error_range;
+            ray.direction = normalize(reflection_ray);
+            attenuation *= point.material.reflectivity;
+        }
+
+        // Update the final color
+        final_color += color;
+    }
+
+    // Need to divide our final color based on our sample count
+    final_color /= float(SAMPLES);
+
+    // Write the color to the output image.
+    imageStore(outputImage, ivec2(x, y), final_color);
+}

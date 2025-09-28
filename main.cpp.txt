@@ -1,0 +1,387 @@
+/*
+NOTES:
+This runs with x64
+*/
+
+#define GLM_ENABLE_EXPERIMENTAL
+
+#include <stdlib.h>
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <string>
+
+#include <GL/glew.h>
+#include <GLFW/glfw3.h>
+#include <glm.hpp>
+#include <gtc/type_ptr.hpp> // value_ptr
+#include <gtx/string_cast.hpp>
+
+#include "json.hpp"
+using json = nlohmann::json;
+
+#include "createQuadVAO.cpp"
+#include "setupShaderPrograms.cpp"
+
+// Info on parsing data from JSON taken from ChatGPT because I've never parsed
+// JSON data, somehow.
+
+// Bounding box
+struct Box {
+    glm::vec3 min;
+    glm::vec3 max;
+};
+
+// Material
+struct Material {
+    glm::vec4 color;
+    glm::vec3 reflectivity;
+    float _pad0;
+    glm::vec3 emission;
+
+    // Makes our material
+    Material(glm::vec4 c, glm::vec3 r, glm::vec3 e) : color(c), reflectivity(r), emission(e) {}
+};
+
+// Molecule
+struct Molecule {
+    std::vector<float> quadruples;
+    std::vector<float> color;
+    Box box;
+
+    // Make our molecule from JSON
+    static Molecule from_json(const json& j) {
+        Molecule m;
+        m.quadruples = j.at("quadruples").get<std::vector<float>>();
+        m.color = j.at("color").get<std::vector<float>>();
+        std::vector<float> t1 = j.at("box").at("min").get<std::vector<float>>();
+        std::vector<float> t2 = j.at("box").at("max").get<std::vector<float>>();
+        m.box.min = glm::vec3(t1[0], t1[1], t1[2]);
+        m.box.max = glm::vec3(t2[0], t2[1], t2[2]);
+        return m;
+    }
+};
+
+// Sphere...duh
+struct Sphere {
+    glm::vec3 center;
+    float radius;
+    glm::vec3 color;
+    float padding;
+};
+
+// Wall...duh
+struct Wall {
+    glm::vec3 color;
+    glm::mat4 transformation;
+
+    Wall(glm::vec3 c, glm::mat4 t) : color(c), transformation(t){}
+};
+
+// Object that can hold walls and spheres
+struct Object {
+    glm::vec4 type;
+    glm::vec3 center;
+    float _pad1;
+    glm::vec3 scale;
+    float _pad2;
+    glm::vec3 color;
+    float _pad3;
+    glm::mat4 transformation;
+};
+
+// Light struct
+struct Light {
+    glm::vec4 center;
+    glm::vec3 scale;
+    float _pad1;
+    glm::vec3 color;
+    float _pad2;
+};
+
+// Function to parse the JSON file into a map of molecules
+std::map<std::string, Molecule> parseMolecules(const std::string& filename) {
+    std::ifstream file(filename);
+    if (!file.is_open()) {
+        throw std::runtime_error("Could not open file");
+    }
+
+    json j;
+    file >> j;
+
+    std::map<std::string, Molecule> molecules;
+    for (auto& item : j.items()) {
+        std::string name = item.key();
+        json data = item.value();
+        molecules[name] = Molecule::from_json(data);
+    }
+    return molecules;
+}
+
+// Parse our molecule data into spheres
+std::vector<Sphere> parseSpheres(Molecule mol) {
+    std::vector<Sphere> spheres;
+    Sphere s;
+    int color_i = 0;
+    for (int i = 0; i < mol.quadruples.size(); i += 4) {
+        s.center = glm::vec3(mol.quadruples[i], mol.quadruples[i + 1], mol.quadruples[i + 2]);
+        s.radius = mol.quadruples[i + 3];
+        s.color = glm::vec3(mol.color[color_i], mol.color[color_i + 1], mol.color[color_i + 2]) / 255.0f;
+        color_i += 3;
+        spheres.push_back(s);
+    }
+    return spheres;
+}
+
+// Convert our sphere into an object
+Object sphereToObject(Sphere s) {
+    Object o;
+    o.type = glm::vec4(0);
+    o.center = s.center;
+    o.scale = glm::vec3(s.radius);
+    o.color = s.color;
+    return o;
+}
+
+// Convert our wall into an object
+Object wallToObject(Wall w) {
+    Object o;
+    o.type = glm::vec4(1);
+    o.color = w.color;
+    o.transformation = w.transformation;
+    return o;
+}
+
+
+// Callback for exiting the graphics window
+static void key_callback(GLFWwindow* window, int key, int keycode, int action, int mods) {
+    // If the user presses the ESC key, the window should close
+    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
+    }
+}
+
+// Main
+int main()
+{
+    // Scale the window
+    int window_scalar = 2;
+    // Window width and height
+    int width = 640 * window_scalar, height = 480 * window_scalar;
+    // If glfw fails to init, exit
+    if (!glfwInit()) {
+        std::cout << "GLFW failed to initialize!";
+        return -1;
+    }
+    // Window! If it fails to create, exit glfw and exit. Otherwise, set the context and callback
+    GLFWwindow* window = glfwCreateWindow(width, height, "Assignment 1", NULL, NULL);
+    if (!window) {
+        std::cout << "Window failed to create!";
+        glfwTerminate();
+        return -1;
+    }
+    // Need ti naje context current
+    glfwMakeContextCurrent(window);
+    // Set keys (ESC to...escape)
+    glfwSetKeyCallback(window, key_callback);
+    // Try to initiate glew and exit if failure
+    GLenum err;
+    if ((err = glewInit()) != GLEW_OK) {
+        std::cout << "GLEW failed to initialize due to this error: " << glewGetErrorString(err) << std::endl;
+        return -1;
+    }
+    // Some variables for maintaining framerate
+    const double fpsLimit = 1.0 / 60.0;
+    double lastFrameTime = 0;
+    
+    // Polygon mode for fill or lines
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    // Enable depth testing
+    glEnable(GL_DEPTH_TEST);
+    // Enable face culling
+
+    glViewport(0, 0, width, height);
+
+    unsigned int computeShader = setupComputeProgram(width, height);
+    unsigned int quadShader = setupDrawProgram();
+
+    GLuint quadVAO = createQuadVAO();
+
+    // texture size
+    const unsigned int TEXTURE_WIDTH = 640, TEXTURE_HEIGHT = 480;
+    unsigned int texture;
+    glGenTextures(1, &texture);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, TEXTURE_WIDTH, TEXTURE_HEIGHT, 0, GL_RGBA,
+        GL_FLOAT, NULL);
+
+    glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+
+    // Loading molecules comes from ChatGPT
+
+    // Load in the molecules from JSON
+    std::map<std::string, Molecule> molecules = parseMolecules("molecules.json");
+    // Print out the parsed data
+    for (const auto& pair : molecules) {
+        const std::string& name = pair.first;
+        const Molecule& mol = pair.second;
+        std::cout << "Molecule: " << name << "\n";
+        std::cout << "  Quadruples count: " << mol.quadruples.size() << "\n";
+        std::cout << "  Color count: " << mol.color.size() << "\n";
+        std::cout << "  Box min: ";
+        std::cout << mol.box.min[0] << ", " << mol.box.min[1] << ", " << mol.box.min[2] << " ";
+        std::cout << "\n  Box max: ";
+        std::cout << mol.box.max[0] << ", " << mol.box.max[1] << ", " << mol.box.max[2] << " ";
+        std::cout << "\n\n";
+    }
+
+    // Select a molecule
+    Molecule display_molecule = molecules["Ethanol"];
+    std::vector<Sphere> spheres = parseSpheres(display_molecule);
+
+    for (Sphere s : spheres) {
+        std::cout << "Current sphere:\n";
+        std::cout << "Center: " << to_string(s.center);
+        std::cout << ", Radius: " << s.radius;
+        std::cout << ", Color: " << to_string(s.color) << "\n";
+    }
+
+    std::vector<Object> objects;
+    for (Sphere s : spheres) {
+        objects.push_back(sphereToObject(s));
+    }
+
+    // Box uniform
+    glUseProgram(computeShader);
+    GLuint boxLoc = glGetUniformLocation(computeShader, "box_center");
+    GLuint diagonalLoc = glGetUniformLocation(computeShader, "box_diagonal");
+    GLuint cameraLoc = glGetUniformLocation(computeShader, "camera_center");
+    GLuint upLoc = glGetUniformLocation(computeShader, "up");
+    GLuint fovLoc = glGetUniformLocation(computeShader, "fov");
+    GLuint lightLoc = glGetUniformLocation(computeShader, "light_pos");
+    glUseProgram(0);
+    glm::vec3 box_center = (display_molecule.box.min + display_molecule.box.max) / 2.0f;
+    float box_diagonal = glm::length(display_molecule.box.max - display_molecule.box.min);
+    std::cout << "BOX DIAGONAL: " << box_diagonal << '\n';
+    // Adjusted to box_diagonal * 1 for better visibility during project
+    float camera_distance = box_diagonal;
+    glm::vec3 camera_center(0, 0, camera_distance);
+    glm::vec3 up(0, 1, 0);
+    // Adjusted FOV to 45 degrees for assignment 6
+    float fov = 45.0f;
+    // Light position
+    glm::vec4 light_pos(0, 0, camera_distance, 1);
+
+    // Let's set up the transformation matrices for the 5 canonical AABBs (floor, walls, ceiling)
+    // Each box has a 2x2 face (-1, -1, -1) to (1, 1, 1) type beat, but doesn't necessarily need thickness/width
+    // Centered on (0, 0, 0)
+    std::vector<glm::mat4> transformation_matrices;
+    glm::mat4 canonical_aabb_matrix = glm::scale(glm::mat4(1.0f), glm::vec3(box_diagonal / 2.0f));
+    for (int i = 0; i < 5; i++) {
+        transformation_matrices.push_back(canonical_aabb_matrix);
+    }
+
+    // Set up our walls
+    std::vector<Wall> walls;
+    transformation_matrices[0] = glm::translate(transformation_matrices[0], glm::vec3(0.0, 0.0, -1.1));
+    transformation_matrices[0] = glm::scale(transformation_matrices[0], glm::vec3(1.0, 1.0, 0.1));
+    walls.push_back(Wall(glm::vec3(1), transformation_matrices[0]));
+
+    transformation_matrices[1] = glm::translate(transformation_matrices[1], glm::vec3(-1.1, 0.0, 0.0));
+    transformation_matrices[1] = glm::scale(transformation_matrices[1], glm::vec3(0.1, 1.0, 1.0));
+    walls.push_back(Wall(glm::vec3(1, 0, 0), transformation_matrices[1]));
+
+    transformation_matrices[2] = glm::translate(transformation_matrices[2], glm::vec3(0.0, -1.1, 0.0));
+    transformation_matrices[2] = glm::scale(transformation_matrices[2], glm::vec3(1.0, 0.1, 1.0));
+    walls.push_back(Wall(glm::vec3(0, 1, 0), transformation_matrices[2]));
+
+    transformation_matrices[3] = glm::translate(transformation_matrices[3], glm::vec3(1.1, 0.0, 0.0));
+    transformation_matrices[3] = glm::scale(transformation_matrices[3], glm::vec3(0.1, 1.0, 1.0));
+    walls.push_back(Wall(glm::vec3(0, 0, 1), transformation_matrices[3]));
+
+    transformation_matrices[4] = glm::translate(transformation_matrices[4], glm::vec3(0.0, 1.1, 0.0));
+    transformation_matrices[4] = glm::scale(transformation_matrices[4], glm::vec3(1.0, 0.1, 1.0));
+    walls.push_back(Wall(glm::vec3(0, 1, 0), transformation_matrices[4]));
+
+    // Turn our walls into objecs
+    for (Wall wall : walls) {
+        objects.push_back(wallToObject(wall));
+    }
+    
+    // Rotating our camera
+    float rotation_angle = 0;
+    int rotation_direction = 1;
+
+    GLuint object_buffer = 0;
+    glGenBuffers(1, &object_buffer);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, object_buffer);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, objects.size() * sizeof(Object), objects.data(), GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, object_buffer);
+    // Unbind the buffer for now
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    // So long as the window hasn't been exited
+    while (!glfwWindowShouldClose(window)) {
+        double now = glfwGetTime();
+        // So long as we meet our frame limit
+        if ((now - lastFrameTime) >= fpsLimit) {
+            // Clear the color buffer
+            glClearColor(0.0, 0.0, 0.0, 0.0);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+            // Dispatch the compute shader
+            glUseProgram(computeShader);
+            // Uniforms
+            glUniform3fv(boxLoc, 1, &box_center[0]);
+            glUniform1fv(diagonalLoc, 1, &box_diagonal);
+            glUniform3fv(cameraLoc, 1, &camera_center[0]);
+            glUniform3fv(upLoc, 1, &up[0]);
+            glUniform1fv(fovLoc, 1, &fov);
+            glUniform4fv(lightLoc, 1, &light_pos[0]);
+
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, object_buffer);
+
+            // Other stuff
+            glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+            glDispatchCompute(width / 1, height / 1, 1); // Adjust workgroup size (local_size_x = 8, local_size_y = 8).
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT); // Ensure the compute shader completes before rendering.
+
+            // Render the fullscreen quad using the generated texture
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(quadShader);
+            glBindVertexArray(quadVAO);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            
+            // Update camera
+            if (rotation_angle > 3) {
+                rotation_angle = 0.5;
+            }
+            rotation_angle += 0.01;
+            camera_center = glm::vec3(camera_distance * cos(rotation_angle),
+                0.0,
+                camera_distance * sin(rotation_angle)
+            );
+
+            // Not necessary for now
+            glUseProgram(0);
+            // Swap the buffers
+            glfwSwapBuffers(window);
+            lastFrameTime = now;
+        }
+        // Check if any events (ESC key) occurred
+        glfwPollEvents();
+    }
+
+    // Delete what we don't need anymore (vao, vbo, program) and terminate
+    glfwTerminate();
+    std::cout << "Program terminated!";
+    return 0;
+}
